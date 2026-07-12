@@ -1,0 +1,1200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>NTEP Turfgrass Explorer</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    *{margin:0;padding:0;box-sizing:border-box;}
+    body{background:#0f172a;font-family:"Segoe UI",system-ui,sans-serif;}
+    input,select,button{font-family:inherit;}
+    details summary{list-style:none;}
+    details summary::-webkit-details-marker{display:none;}
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useMemo, useCallback, useEffect } = React;
+
+const PROXY_URL = "https://script.google.com/macros/s/AKfycbzG478BC2WFHqYJ9C-HSg-jox3GOJxKrfy5xu-AAr3iwooa6vn2RrKSWxxOljDjIsLT/exec";
+
+// ── localStorage cache helpers ─────────────────────────────────────────────
+const CACHE_KEY  = "ntep_v3_";
+const CACHE_DAYS = 30;
+
+function cacheRead(id) {
+  try {
+    const raw = localStorage.getItem(CACHE_KEY + id);
+    if (!raw) return null;
+    const { data, ts } = JSON.parse(raw);
+    if (Date.now() - ts > CACHE_DAYS * 86400000) { localStorage.removeItem(CACHE_KEY + id); return null; }
+    return { data, ageMs: Date.now() - ts };
+  } catch (_) { return null; }
+}
+function cacheWrite(id, data) {
+  try { localStorage.setItem(CACHE_KEY + id, JSON.stringify({ data, ts: Date.now() })); } catch (_) {}
+}
+function cacheClear(id) { try { localStorage.removeItem(CACHE_KEY + id); } catch (_) {} }
+function cacheHas(id) { return cacheRead(id) !== null; }
+function humanAge(ms) {
+  const d = Math.floor(ms / 86400000), h = Math.floor(ms / 3600000), m = Math.floor(ms / 60000);
+  return d >= 1 ? d + "d ago" : h >= 1 ? h + "h ago" : m >= 1 ? m + "m ago" : "just now";
+}
+
+// ── Hard-coded subfolder map from NTEP species index pages ────────────────────────────────────────
+// Format: trialId -> [primary subfolder, ...fallbacks in order of completeness]
+// Naming: {trialId}_{pubYear2d}-{seqNum}[f]  |  Prefix = trialId + pubYear2d
+const SUBFOLDER_MAP = {
+  "bg19": ["bg19_24-11f"],
+  "bg13": ["bg13_18-14f"],
+  "bg07": ["bg07_13-10f"],
+  "bg02": ["bg02_07-10f"],
+  "bg97": ["bg97_02-7f"],
+  "bt20g":["bt20g_25-4","bt20g_24-4","bt20g_23-2","bt20g_22-2"],
+  "bt14g":["bt14g_20-9f","bt14g_19-8"],
+  "bt20f":["bt20f_25-5","bt20f_24-4","bt20f_23-3","bt20f_22-1"],
+  "bt14f":["bt14f_20-9f","bt14f_20-9","bt14f_19-8","bt14f_18-7"],
+  "bu02": ["bu02_07-12f"],
+  "bu96": ["bu96_01-18f"],
+  "bu91": ["bu91_96-14f"],
+  "ff20": ["ff20_25-7","ff20_24-4"],
+  "ff14": ["ff14_20-14f"],
+  "ff08": ["ff08_14-9f"],
+  "ff03": ["ff03_08-9f"],
+  "ff98": ["ff98_03-9f"],
+  "kb23": ["kb23_26-2","kb23_25-1"],
+  "kb17": ["kb17_23-11f","kb17_22-9","kb17_21-5"],
+  "kb11": ["kb11_17-10f","kb11_17-9"],
+  "kb05": ["kb05_11-10f","kb05_11-9","kb05_09-10"],
+  "kb00": ["kb00_06-11f"],
+  "kb95h":["kb95h_01-12f"],
+  "kb90h":["kb90h_96-11f"],
+  "pr22": ["pr22_26-5","pr22_25-4","pr22_24-1"],
+  "pr16": ["pr16_22-12f"],
+  "pr10": ["pr10_15-7f"],
+  "pr04": ["pr04_10-11f"],
+  "pr99": ["pr99_04-8f"],
+  "sa23": ["sa23_26-3","sa23_25-2"],
+  "sa16": ["sa16_21-14f"],
+  "sa07": ["sa07_13-12f"],
+  "sp23": ["sp23_26-4","sp23_25-3"],
+  "sp16": ["sp16_21-15f"],
+  "tf18": ["tf18_24-9f"],
+  "tf12": ["tf12_18-13f"],
+  "tf06": ["tf06_12-10f"],
+  "tf01": ["tf01_06-12f"],
+  "zg19": ["zg19_24-12f"],
+  "zg13": ["zg13_18-15f"],
+  "zg07": ["zg07_13-11f"],
+  "zg02": ["zg02_07-11f"],
+};
+
+
+function guessPatterns(id, dataYears) {
+  const pat = [];
+  const rm = dataYears.match(/(\d{4})[-\u2013](\d{2,4})/);
+  if (rm) {
+    const sy = parseInt(rm[1]);
+    let ey = parseInt(rm[2]);
+    if (ey < 100) ey = (sy - (sy % 100)) + ey;
+    const s2 = sy.toString().slice(-2), e2 = ey.toString().slice(-2), n = ey - sy + 1;
+    pat.push({ subfolder: id + "_" + e2 + "-" + n,  prefix: id + e2 });
+    pat.push({ subfolder: id + "_" + s2 + "-" + n,  prefix: id + s2 });
+    pat.push({ subfolder: id + "_" + s2 + "-" + e2, prefix: id + s2 });
+    pat.push({ subfolder: id + "_" + e2,             prefix: id + e2 });
+    pat.push({ subfolder: id + s2 + "-" + n,         prefix: id + s2 });
+  } else {
+    const sm = dataYears.match(/(\d{4})/);
+    if (sm) {
+      const y2 = sm[1].slice(-2);
+      pat.push({ subfolder: id + "_" + y2 + "-1", prefix: id + y2 });
+      pat.push({ subfolder: id + "_" + y2,         prefix: id + y2 });
+    }
+  }
+  return pat;
+}
+
+// ── Variable name detection ───────────────────────────────────────────────
+function detectVar(text) {
+  const t = text.toLowerCase();
+  if (t.includes("dollar spot"))         return "DISEASES Dollar spot";
+  if (t.includes("necrotic ring"))       return "DISEASES Necrotic Ring Spot";
+  if (t.includes("brown patch"))         return "DISEASES Brown patch";
+  if (t.includes("crown rust"))          return "DISEASES Crown rust";
+  if (t.includes("typhula"))             return "DISEASES Typhula blight";
+  if (t.includes("melting"))             return "DISEASES Melting-out spring";
+  if (t.includes("fusarium"))            return "DISEASES Fusarium Patch";
+  if (t.includes("gray leaf")||t.includes("grey leaf")) return "DISEASES Gray leaf spot";
+  if (t.includes("pythium"))             return "DISEASES Pythium blight";
+  if (t.includes("dollar"))             return "DISEASES Dollar spot";
+  if (t.includes("leaf texture")||(t.includes("texture")&&!t.includes("quality"))) return "LEAF TEXTURE";
+  if (t.includes("genetic color")||(t.includes("color")&&!t.includes("quality")&&!t.includes("winter")&&!t.includes("disease"))) return "GENETIC COLOR";
+  if (t.includes("winter")&&t.includes("color")) return "GENETIC COLOR";
+  if (t.includes("wear"))                return "WEAR TOLERANCE";
+  if (t.includes("seedling")||t.includes("establishment")) return "SEEDLING VIGOR";
+  if (t.includes("greenup")||t.includes("green-up")) return "GREENUP";
+  if (t.includes("spring")&&t.includes("density"))  return "DENSITY SPRING";
+  if (t.includes("summer")&&t.includes("density"))  return "DENSITY SUMMER";
+  if (t.includes("fall")&&t.includes("density"))    return "DENSITY FALL";
+  if (t.includes("density"))             return "DENSITY SPRING";
+  if (t.includes("drought")||t.includes("water use")||t.includes("wilting")) return "DROUGHT TOLERANCE wilting";
+  if (t.includes("percent live")||t.includes("recovery")) return "DROUGHT TOLERANCE recovery";
+  if (t.includes("winter")&&t.includes("quality"))  return "QUALITY WINTER";
+  if (t.includes("spring")&&t.includes("quality"))  return "QUALITY SPRING";
+  if (t.includes("summer")&&t.includes("quality"))  return "QUALITY SUMMER";
+  if ((t.includes("fall")||t.includes("autumn"))&&t.includes("quality")) return "QUALITY FALL";
+  if (t.includes("overall")||t.includes("turfgrass quality")||t.includes("quality rating")) return "QUALITY RATINGS";
+  if (t.includes("quality"))             return "QUALITY RATINGS";
+  if (t.includes("poa annua")||t.includes("poa invasion")) return "POA ANNUA INVASION";
+  if (t.includes("weed"))                return "PERCENT WEEDS";
+  return null;
+}
+
+// ── NTEP file parser ──────────────────────────────────────────────────────
+function parseFile(raw) {
+  if (!raw || raw.length < 50) return null;
+  const lines = raw.split("\n");
+  let hIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/\bENTRY\b/.test(lines[i]) && /\bCULTIVAR\b/.test(lines[i])) { hIdx = i; break; }
+  }
+  if (hIdx < 0) return null;
+  const hdr = lines[hIdx];
+  const cultivarCol = hdr.indexOf("CULTIVAR"), meanCol = hdr.lastIndexOf("MEAN");
+  if (cultivarCol < 0 || meanCol < 0) return null;
+  const between = hdr.substring(cultivarCol + 8, meanCol);
+  const siteRx = /\b([A-Z]{2,3}\d{1,2})\b/g;
+  const sites = []; let sm;
+  while ((sm = siteRx.exec(between)) !== null) sites.push({ code: sm[1], col: cultivarCol + 8 + sm.index });
+  const nameEnd = sites.length > 0 ? sites[0].col : meanCol;
+  const headerText = lines.slice(0, hIdx).join("\n");
+  const lsdM = headerText.match(/LSD\s*\([^)]+\)\s*=\s*([\d.]+)/i);
+  const lsd  = lsdM ? parseFloat(lsdM[1]) : null;
+  const varKey = detectVar(headerText);
+  const cultivars = [];
+  for (let i = hIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*[-=*]{3,}/.test(line) || /^\s*(LSD|CV\b|NS\b)/i.test(line)) continue;
+    const em = line.match(/^\s*(\d+)\s+/);
+    if (!em) continue;
+    let name = line.substring(em.index + em[0].length, nameEnd).trim();
+    if (!name) continue;
+    let ca = true;
+    if (name.endsWith(" NC") || name.includes("(NC)")) { ca = false; name = name.replace(/\s*\(?NC\)?$/, "").trim(); }
+    if (name.endsWith("*")) { ca = false; name = name.slice(0, -1).trim(); }
+    const data = {};
+    for (const site of sites) {
+      const v = parseFloat(line.substring(site.col, site.col + 7).trim().split(/\s+/)[0]);
+      if (!isNaN(v) && v > 0) data[site.code] = v;
+    }
+    const mv = parseFloat(line.substring(meanCol).trim().split(/\s+/)[0]);
+    if (!isNaN(mv) && mv > 0) data["MEAN"] = mv;
+    if (data["MEAN"] != null) cultivars.push({ name, ca, data });
+  }
+  return cultivars.length > 0 ? { varKey, lsd, sites: sites.map(s => s.code), cultivars } : null;
+}
+
+// ── Proxy helpers ─────────────────────────────────────────────────────────
+async function testProxy(ntepUrl) {
+  const proxyUrl = PROXY_URL + "?url=" + encodeURIComponent(ntepUrl);
+  try {
+    const res = await fetch(proxyUrl, { cache: "no-store" });
+    const text = await res.text();
+    if (text.startsWith('{"error"')) {
+      return { ok: false, text: JSON.parse(text).error || "Proxy returned error" };
+    }
+    return { ok: true, text: text.substring(0, 200) };
+  } catch (err) {
+    return { ok: false, text: err.message };
+  }
+}
+
+async function proxyFetch(ntepUrl, nocache = false) {
+  const url = PROXY_URL + "?url=" + encodeURIComponent(ntepUrl) + (nocache ? "&nocache=1" : "");
+  const res  = await fetch(url, { cache: "no-store" });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const text = await res.text();
+  if (text.startsWith('{"error"')) throw new Error(JSON.parse(text).error || "Proxy error");
+  return text;
+}
+
+// ── Probe one subfolder: fetch t01-t30 in batches of 5 ───────────────────
+async function probeSubfolder(trialId, subfolder, nocache, onProgress) {
+  // Derive prefix: trialId + 2-digit year from subfolder
+  // Extract year from AFTER the underscore: "kb17_22-5" -> "22", not "17"
+  const m2 = subfolder.match(/_(\d{2})/) || subfolder.match(/(\d{2})$/);
+  const prefix = trialId + (m2 ? m2[1] : "");
+  const base = "https://ntep.org/data/" + trialId + "/" + subfolder + "/" + prefix;
+  const BATCH = 5, MAX = 30;
+  const allParsed = []; let hits = 0, emptyBatches = 0;
+
+  for (let start = 1; start <= MAX; start += BATCH) {
+    const nums = Array.from({ length: BATCH }, (_, k) => start + k).filter(n => n <= MAX);
+    onProgress && onProgress({ label: subfolder + ": tables " + start + "–" + nums[nums.length-1], pct: Math.round((start/MAX)*85) });
+    const settled = await Promise.allSettled(nums.map(async t => {
+      const text = await proxyFetch(base + "t" + String(t).padStart(2,"0") + ".txt", nocache);
+      return text;
+    }));
+    let batchHits = 0;
+    for (const r of settled) {
+      if (r.status !== "fulfilled") continue;
+      try {
+        const p = parseFile(r.value);
+        if (p && p.varKey && p.cultivars.length > 0) { allParsed.push(p); hits++; batchHits++; }
+      } catch(_) {}
+    }
+    if (batchHits === 0) emptyBatches++; else emptyBatches = 0;
+    if (hits > 0 && emptyBatches >= 2) break;
+    if (hits === 0 && start + BATCH > BATCH * 2) throw new Error("No data in " + subfolder + " (tried " + base + "t01.txt etc)");
+  }
+  if (hits === 0) throw new Error("No parseable files in " + subfolder);
+
+  onProgress && onProgress({ label: "Assembling " + hits + " tables…", pct: 92 });
+  const cm = {}, vars = [], sitesSet = new Set(), lsdVals = {};
+  for (const p of allParsed) {
+    if (p.varKey && !vars.includes(p.varKey)) vars.push(p.varKey);
+    if (p.lsd && p.varKey) lsdVals[p.varKey] = p.lsd;
+    p.sites.forEach(s => sitesSet.add(s));
+    for (const c of p.cultivars) {
+      if (!cm[c.name]) cm[c.name] = { name: c.name, ca: c.ca ?? true, data: {} };
+      if (p.varKey) cm[c.name].data[p.varKey] = c.data;
+      if (c.ca != null) cm[c.name].ca = c.ca;
+    }
+  }
+  return {
+    variables: vars, sites: [...sitesSet, "MEAN"],
+    cultivars: Object.values(cm), lsdValues: lsdVals,
+    _live: true, _tablesLoaded: hits, _subfolder: subfolder,
+  };
+}
+
+// ── Main trial loader ─────────────────────────────────────────────────────
+async function loadLive(trial, subfolderOverride, nocache, onProgress) {
+  const id = trial.id;
+  let subfolders = [];
+  if (subfolderOverride) {
+    subfolders = [subfolderOverride];
+  } else if (SUBFOLDER_MAP[id]) {
+    subfolders = SUBFOLDER_MAP[id];
+    onProgress && onProgress({ label: "Using known subfolder: " + subfolders[0], pct: 5 });
+  } else {
+    subfolders = guessPatterns(id, trial.dataYears).map(p => p.subfolder);
+    onProgress && onProgress({ label: "Guessing subfolder (" + subfolders.length + " candidates)...", pct: 5 });
+  }
+
+  const errors = [];
+  for (const sf of subfolders) {
+    try {
+      const result = await probeSubfolder(id, sf, nocache, onProgress);
+      return { ...result, trialId: id, trialLabel: trial.label, species: trial.species, dataYears: trial.dataYears };
+    } catch (err) {
+      errors.push(err.message);
+    }
+  }
+  throw new Error(
+    "Could not load " + id + ".\n\n" +
+    "Tried " + subfolders.length + " subfolder(s):\n" +
+    errors.join("\n") + "\n\n" +
+    "Browse ntep.org/data/" + id + "/ and paste the correct subfolder in Settings."
+  );
+}
+
+// ── Trial catalogue ───────────────────────────────────────────────────────
+const TRIALS = [
+  { id:"bg19", label:"2019 Bermudagrass (2019-23)",        species:"Bermudagrass",         dataYears:"2019-23", lowInput:false, drought:false },
+  { id:"bg13", label:"2013 Bermudagrass (2013-17)",        species:"Bermudagrass",         dataYears:"2013-17", lowInput:false, drought:false },
+  { id:"bg07", label:"2007 Bermudagrass (2007-12)",        species:"Bermudagrass",         dataYears:"2007-12", lowInput:false, drought:false },
+  { id:"bg02", label:"2002 Bermudagrass (2002-06)",        species:"Bermudagrass",         dataYears:"2002-06", lowInput:false, drought:false },
+  { id:"bg97", label:"1997 Bermudagrass (1997-01)",        species:"Bermudagrass",         dataYears:"1997-01", lowInput:false, drought:false },
+  { id:"bt20g",label:"2020 Bentgrass Putting Green (2021-24)",species:"Bentgrass",        dataYears:"2020-24", lowInput:false, drought:false },
+  { id:"bt20f",label:"2020 Bentgrass Fairway/Tee (2021-24)",  species:"Bentgrass",        dataYears:"2021-24", lowInput:false, drought:false },
+  { id:"bt14g",label:"2014 Bentgrass Putting Green (2015-19)",species:"Bentgrass",        dataYears:"2015-19", lowInput:false, drought:false },
+  { id:"bt14f",label:"2014 Bentgrass Fairway/Tee (2015-19)",  species:"Bentgrass",        dataYears:"2015-19", lowInput:false, drought:false },
+  { id:"bu02", label:"2002 Buffalograss (2002-06)",        species:"Buffalograss",         dataYears:"2002-06", lowInput:false, drought:false },
+  { id:"bu96", label:"1996 Buffalograss (1996-00)",        species:"Buffalograss",         dataYears:"1996-00", lowInput:false, drought:false },
+  { id:"bu91", label:"1991 Buffalograss (1992-95)",        species:"Buffalograss",         dataYears:"1992-95", lowInput:false, drought:false },
+  { id:"cswu22",label:"2022 Cool-Season Water Use (2023-24)",  species:"Cool-Season Water Use",dataYears:"2023-24",lowInput:true,drought:true },
+  { id:"cswu16",label:"2016 Cool-Season Water Use (2017-20)",  species:"Cool-Season Water Use",dataYears:"2017-20",lowInput:true,drought:true },
+  { id:"li15", label:"2015 Low Input Cool-Season (2015-20)",    species:"Cool-Season Low Input",dataYears:"2015-20",lowInput:true,drought:false },
+  { id:"ff20", label:"2020 Fineleaf Fescue (2021-24)",    species:"Fineleaf Fescue",      dataYears:"2021-24", lowInput:false, drought:false },
+  { id:"ff14", label:"2014 Fineleaf Fescue (2015-19)",    species:"Fineleaf Fescue",      dataYears:"2015-19", lowInput:false, drought:false },
+  { id:"ff08", label:"2008 Fineleaf Fescue (2008-13)",    species:"Fineleaf Fescue",      dataYears:"2008-13", lowInput:false, drought:false },
+  { id:"ff03", label:"2003 Fineleaf Fescue (2003-07)",    species:"Fineleaf Fescue",      dataYears:"2003-07", lowInput:false, drought:false },
+  { id:"ff98", label:"1998 Fineleaf Fescue (1998-02)",    species:"Fineleaf Fescue",      dataYears:"1998-02", lowInput:false, drought:false },
+  { id:"ff93", label:"1993 Fineleaf Fescue (1993-97)",    species:"Fineleaf Fescue",      dataYears:"1993-97", lowInput:false, drought:false },
+  { id:"kb23", label:"2023 Kentucky Bluegrass (2024)",    species:"Kentucky Bluegrass",   dataYears:"2024",    lowInput:false, drought:false },
+  { id:"kb17", label:"2017 Kentucky Bluegrass (2018-22)", species:"Kentucky Bluegrass",   dataYears:"2018-22", lowInput:false, drought:false },
+  { id:"kb11", label:"2011 Kentucky Bluegrass (2012-16)", species:"Kentucky Bluegrass",   dataYears:"2012-16", lowInput:false, drought:false },
+  { id:"kb05", label:"2005 Kentucky Bluegrass (2005-10)", species:"Kentucky Bluegrass",   dataYears:"2005-10", lowInput:false, drought:false },
+  { id:"kb00", label:"2000 Kentucky Bluegrass (2000-05)", species:"Kentucky Bluegrass",   dataYears:"2000-05", lowInput:false, drought:false },
+  { id:"kb95h",label:"1995 KBG High Input (1995-00)",    species:"Kentucky Bluegrass",dataYears:"1995-00",lowInput:false,drought:false },
+  { id:"kb95li",label:"1995 KBG Low Input (1995-00)",         species:"Kentucky Bluegrass",dataYears:"1995-00",lowInput:true, drought:false },
+  { id:"kb90lm",label:"1990 KBG Low Maintenance (1991-95)",   species:"Kentucky Bluegrass",dataYears:"1991-95",lowInput:true, drought:false },
+  { id:"kb90h",label:"1990 KBG High Input (1990-95)",   species:"Kentucky Bluegrass",dataYears:"1990-95",lowInput:false,drought:false },
+  { id:"kb85", label:"1985 Kentucky Bluegrass (1986-90)", species:"Kentucky Bluegrass",   dataYears:"1986-90", lowInput:false, drought:false },
+  { id:"kb80", label:"1980 Kentucky Bluegrass (1980-85)", species:"Kentucky Bluegrass",   dataYears:"1980-85", lowInput:false, drought:false },
+  { id:"pr22", label:"2022 Perennial Ryegrass (2023-24)", species:"Perennial Ryegrass",   dataYears:"2023-24", lowInput:false, drought:false },
+  { id:"pr16", label:"2016 Perennial Ryegrass (2017-21)", species:"Perennial Ryegrass",   dataYears:"2017-21", lowInput:false, drought:false },
+  { id:"pr10", label:"2010 Perennial Ryegrass (2010-14)", species:"Perennial Ryegrass",   dataYears:"2010-14", lowInput:false, drought:false },
+  { id:"pr04", label:"2004 Perennial Ryegrass (2005-09)", species:"Perennial Ryegrass",   dataYears:"2005-09", lowInput:false, drought:false },
+  { id:"pr99", label:"1999 Perennial Ryegrass (1999-03)", species:"Perennial Ryegrass",   dataYears:"1999-03", lowInput:false, drought:false },
+  { id:"sa23", label:"2023 St. Augustinegrass (2023-24)", species:"St. Augustinegrass",   dataYears:"2023-24", lowInput:false, drought:false },
+  { id:"sa16", label:"2016 St. Augustinegrass (2017-20)", species:"St. Augustinegrass",   dataYears:"2017-20", lowInput:false, drought:false },
+  { id:"sa07", label:"2007 St. Augustinegrass (2007-12)", species:"St. Augustinegrass",   dataYears:"2007-12", lowInput:false, drought:false },
+  { id:"sp23", label:"2023 Seashore Paspalum (2023-24)",  species:"Seashore Paspalum",    dataYears:"2023-24", lowInput:false, drought:false },
+  { id:"sp16", label:"2016 Seashore Paspalum (2016-20)",  species:"Seashore Paspalum",    dataYears:"2016-20", lowInput:false, drought:false },
+  { id:"tf18", label:"2018 Tall Fescue (2019-23)",        species:"Tall Fescue",          dataYears:"2019-23", lowInput:false, drought:false },
+  { id:"tf12", label:"2012 Tall Fescue (2012-17)",        species:"Tall Fescue",          dataYears:"2012-17", lowInput:false, drought:false },
+  { id:"tf06", label:"2006 Tall Fescue (2006-11)",        species:"Tall Fescue",          dataYears:"2006-11", lowInput:false, drought:false },
+  { id:"tf01", label:"2001 Tall Fescue (2001-05)",        species:"Tall Fescue",          dataYears:"2001-05", lowInput:false, drought:false },
+  { id:"ws18li",label:"2018 Warm-Season Low Input (2018-22)", species:"Warm-Season",      dataYears:"2018-22", lowInput:true,  drought:false },
+  { id:"ws18drt",label:"2018 Warm-Season Drought (2021-22)",  species:"Warm-Season",      dataYears:"2021-22", lowInput:false, drought:true  },
+  { id:"zg19", label:"2019 Zoysiagrass (2019-23)",        species:"Zoysiagrass",          dataYears:"2019-23", lowInput:false, drought:false },
+  { id:"zg13", label:"2013 Zoysiagrass (2013-17)",        species:"Zoysiagrass",          dataYears:"2013-17", lowInput:false, drought:false },
+  { id:"zg07", label:"2007 Zoysiagrass (2007-12)",        species:"Zoysiagrass",          dataYears:"2007-12", lowInput:false, drought:false },
+  { id:"zg02", label:"2002 Zoysiagrass (2002-06)",        species:"Zoysiagrass",          dataYears:"2002-06", lowInput:false, drought:false },
+  { id:"zg96", label:"1996 Zoysiagrass (1996-01)",        species:"Zoysiagrass",          dataYears:"1996-01", lowInput:false, drought:false },
+];
+const ALL_SPECIES = [...new Set(TRIALS.map(t => t.species))].sort();
+
+// ── Demo fallback data (kb17 + pr22) ─────────────────────────────────────
+const DEMO = {
+  kb17: {
+    trialId:"kb17", trialLabel:"2017 Kentucky Bluegrass (2018-22)", species:"Kentucky Bluegrass", dataYears:"2018-22",
+    sites:["MN1","WI1","MI1","OH1","PA1","NY1","ME1","AR1","KY1","MD1","NC1","OK1","TN1","VA1","MEAN"],
+    variables:["QUALITY RATINGS","QUALITY SPRING","QUALITY SUMMER","QUALITY FALL","GENETIC COLOR","LEAF TEXTURE","DENSITY SPRING","DENSITY SUMMER","DISEASES Dollar spot","DISEASES Necrotic Ring Spot","DISEASES Brown patch"],
+    cultivars:[
+      {name:"STARR (GO-2628)",        ca:true, data:{"QUALITY RATINGS":{MEAN:6.6,MN1:6.8,WI1:6.5,MI1:6.4,OH1:6.3,PA1:6.7,VA1:8.1},"QUALITY SPRING":{MEAN:7.1},"QUALITY SUMMER":{MEAN:5.8},"QUALITY FALL":{MEAN:7.2},"GENETIC COLOR":{MEAN:7.3},"LEAF TEXTURE":{MEAN:6.8},"DENSITY SPRING":{MEAN:7.0},"DENSITY SUMMER":{MEAN:6.2},"DISEASES Dollar spot":{MEAN:6.5},"DISEASES Necrotic Ring Spot":{MEAN:7.1},"DISEASES Brown patch":{MEAN:6.3}}},
+      {name:"CLOUD (GO-2425)",        ca:true, data:{"QUALITY RATINGS":{MEAN:6.5,MN1:6.6,WI1:6.4,MI1:6.7,OH1:6.5,PA1:6.4,VA1:7.2},"QUALITY SPRING":{MEAN:7.0},"QUALITY SUMMER":{MEAN:5.7},"QUALITY FALL":{MEAN:7.1},"GENETIC COLOR":{MEAN:7.0},"LEAF TEXTURE":{MEAN:6.5},"DENSITY SPRING":{MEAN:6.8},"DENSITY SUMMER":{MEAN:6.0},"DISEASES Dollar spot":{MEAN:6.2},"DISEASES Necrotic Ring Spot":{MEAN:6.8},"DISEASES Brown patch":{MEAN:6.1}}},
+      {name:"BOMBAY (GO-22B23)",      ca:true, data:{"QUALITY RATINGS":{MEAN:6.5,MN1:6.4,WI1:6.2,MI1:6.5,OH1:6.4,PA1:6.5,VA1:7.9},"QUALITY SPRING":{MEAN:6.9},"QUALITY SUMMER":{MEAN:5.9},"QUALITY FALL":{MEAN:7.0},"GENETIC COLOR":{MEAN:7.1},"LEAF TEXTURE":{MEAN:6.6},"DENSITY SPRING":{MEAN:6.9},"DENSITY SUMMER":{MEAN:6.1},"DISEASES Dollar spot":{MEAN:6.3},"DISEASES Necrotic Ring Spot":{MEAN:6.9},"DISEASES Brown patch":{MEAN:6.2}}},
+      {name:"PPG-KB 1131",            ca:false,data:{"QUALITY RATINGS":{MEAN:6.5,MN1:6.5,WI1:6.3,MI1:6.9,OH1:6.2,PA1:6.6,VA1:6.8},"QUALITY SPRING":{MEAN:6.8},"QUALITY SUMMER":{MEAN:5.9},"QUALITY FALL":{MEAN:6.8},"GENETIC COLOR":{MEAN:6.9},"LEAF TEXTURE":{MEAN:6.7},"DENSITY SPRING":{MEAN:6.8},"DENSITY SUMMER":{MEAN:6.0},"DISEASES Dollar spot":{MEAN:6.4},"DISEASES Necrotic Ring Spot":{MEAN:7.0},"DISEASES Brown patch":{MEAN:6.0}}},
+      {name:"AFTER MIDNIGHT",         ca:true, data:{"QUALITY RATINGS":{MEAN:6.4,MN1:6.5,WI1:6.3,MI1:7.2,OH1:6.0,PA1:6.3,VA1:6.1},"QUALITY SPRING":{MEAN:6.9},"QUALITY SUMMER":{MEAN:5.6},"QUALITY FALL":{MEAN:6.9},"GENETIC COLOR":{MEAN:8.1},"LEAF TEXTURE":{MEAN:6.5},"DENSITY SPRING":{MEAN:7.0},"DENSITY SUMMER":{MEAN:5.8},"DISEASES Dollar spot":{MEAN:5.8},"DISEASES Necrotic Ring Spot":{MEAN:6.6},"DISEASES Brown patch":{MEAN:5.9}}},
+      {name:"MIDNIGHT",               ca:true, data:{"QUALITY RATINGS":{MEAN:6.2,MN1:6.3,WI1:6.2,MI1:6.9,OH1:6.0,PA1:6.2,VA1:6.6},"QUALITY SPRING":{MEAN:6.7},"QUALITY SUMMER":{MEAN:5.3},"QUALITY FALL":{MEAN:6.8},"GENETIC COLOR":{MEAN:8.3},"LEAF TEXTURE":{MEAN:6.3},"DENSITY SPRING":{MEAN:6.8},"DENSITY SUMMER":{MEAN:5.6},"DISEASES Dollar spot":{MEAN:5.9},"DISEASES Necrotic Ring Spot":{MEAN:6.5},"DISEASES Brown patch":{MEAN:5.8}}},
+      {name:"ELECTRIC (PST-K11-118)", ca:true, data:{"QUALITY RATINGS":{MEAN:6.3,MN1:6.2,WI1:6.1,MI1:6.3,OH1:6.2,PA1:6.3,VA1:7.3},"QUALITY SPRING":{MEAN:6.7},"QUALITY SUMMER":{MEAN:5.6},"QUALITY FALL":{MEAN:6.7},"GENETIC COLOR":{MEAN:7.4},"LEAF TEXTURE":{MEAN:6.2},"DENSITY SPRING":{MEAN:6.7},"DENSITY SUMMER":{MEAN:5.8},"DISEASES Dollar spot":{MEAN:6.2},"DISEASES Necrotic Ring Spot":{MEAN:6.8},"DISEASES Brown patch":{MEAN:6.0}}},
+      {name:"SKYE",                   ca:true, data:{"QUALITY RATINGS":{MEAN:6.3,MN1:6.1,WI1:6.0,MI1:6.4,OH1:6.1,PA1:6.3,VA1:7.7},"QUALITY SPRING":{MEAN:6.7},"QUALITY SUMMER":{MEAN:5.5},"QUALITY FALL":{MEAN:6.8},"GENETIC COLOR":{MEAN:6.9},"LEAF TEXTURE":{MEAN:6.3},"DENSITY SPRING":{MEAN:6.6},"DENSITY SUMMER":{MEAN:5.7},"DISEASES Dollar spot":{MEAN:6.3},"DISEASES Necrotic Ring Spot":{MEAN:7.0},"DISEASES Brown patch":{MEAN:6.0}}},
+      {name:"BLUE DEVIL",             ca:true, data:{"QUALITY RATINGS":{MEAN:6.1,MN1:6.0,WI1:5.9,MI1:6.4,OH1:5.9,PA1:6.1,VA1:6.6},"QUALITY SPRING":{MEAN:6.5},"QUALITY SUMMER":{MEAN:5.3},"QUALITY FALL":{MEAN:6.5},"GENETIC COLOR":{MEAN:7.1},"LEAF TEXTURE":{MEAN:5.9},"DENSITY SPRING":{MEAN:6.4},"DENSITY SUMMER":{MEAN:5.5},"DISEASES Dollar spot":{MEAN:6.0},"DISEASES Necrotic Ring Spot":{MEAN:6.6},"DISEASES Brown patch":{MEAN:5.7}}},
+      {name:"BARVETTE HGT",           ca:true, data:{"QUALITY RATINGS":{MEAN:6.2,MN1:6.1,WI1:6.0,MI1:6.1,OH1:5.7,PA1:6.2,VA1:7.9},"QUALITY SPRING":{MEAN:6.6},"QUALITY SUMMER":{MEAN:5.4},"QUALITY FALL":{MEAN:6.7},"GENETIC COLOR":{MEAN:7.0},"LEAF TEXTURE":{MEAN:6.0},"DENSITY SPRING":{MEAN:6.5},"DENSITY SUMMER":{MEAN:5.6},"DISEASES Dollar spot":{MEAN:6.1},"DISEASES Necrotic Ring Spot":{MEAN:6.7},"DISEASES Brown patch":{MEAN:5.9}}},
+      {name:"PROSPERITY",             ca:true, data:{"QUALITY RATINGS":{MEAN:5.6,MN1:5.5,WI1:5.4,MI1:6.4,OH1:5.5,PA1:5.6,VA1:5.9},"QUALITY SPRING":{MEAN:6.0},"QUALITY SUMMER":{MEAN:4.8},"QUALITY FALL":{MEAN:5.9},"GENETIC COLOR":{MEAN:6.5},"LEAF TEXTURE":{MEAN:5.5},"DENSITY SPRING":{MEAN:5.9},"DENSITY SUMMER":{MEAN:5.1},"DISEASES Dollar spot":{MEAN:5.5},"DISEASES Necrotic Ring Spot":{MEAN:6.1},"DISEASES Brown patch":{MEAN:5.3}}},
+      {name:"KENBLUE",                ca:true, data:{"QUALITY RATINGS":{MEAN:5.0,MN1:4.9,WI1:4.8,MI1:5.4,OH1:4.7,PA1:4.9,VA1:6.3},"QUALITY SPRING":{MEAN:5.3},"QUALITY SUMMER":{MEAN:4.2},"QUALITY FALL":{MEAN:5.2},"GENETIC COLOR":{MEAN:5.8},"LEAF TEXTURE":{MEAN:4.9},"DENSITY SPRING":{MEAN:5.2},"DENSITY SUMMER":{MEAN:4.4},"DISEASES Dollar spot":{MEAN:4.9},"DISEASES Necrotic Ring Spot":{MEAN:5.4},"DISEASES Brown patch":{MEAN:4.7}}},
+    ],
+    lsdValues:{"QUALITY RATINGS":0.4,"GENETIC COLOR":0.5},
+    _demo:true,
+  },
+  pr22: {
+    trialId:"pr22", trialLabel:"2022 Perennial Ryegrass (2023-24)", species:"Perennial Ryegrass", dataYears:"2023-24",
+    sites:["MA1","NJ1","OH1","OR1","VA1","WI1","MEAN"],
+    variables:["QUALITY RATINGS","QUALITY SPRING","QUALITY SUMMER","QUALITY FALL","GENETIC COLOR","LEAF TEXTURE","DENSITY SPRING","DISEASES Dollar spot","DISEASES Crown rust"],
+    cultivars:[
+      {name:"ACCENT II",    ca:true, data:{"QUALITY RATINGS":{MEAN:7.1,MA1:7.0,NJ1:7.2,OH1:7.0,OR1:7.3,VA1:7.1,WI1:6.9},"QUALITY SPRING":{MEAN:7.5},"QUALITY SUMMER":{MEAN:6.4},"QUALITY FALL":{MEAN:7.4},"GENETIC COLOR":{MEAN:7.8},"LEAF TEXTURE":{MEAN:7.0},"DENSITY SPRING":{MEAN:7.3},"DISEASES Dollar spot":{MEAN:7.2},"DISEASES Crown rust":{MEAN:7.5}}},
+      {name:"BRIGHTSTAR SLT",ca:true,data:{"QUALITY RATINGS":{MEAN:7.0,MA1:6.9,NJ1:7.1,OH1:6.9,OR1:7.2,VA1:7.0,WI1:6.8},"QUALITY SPRING":{MEAN:7.3},"QUALITY SUMMER":{MEAN:6.3},"QUALITY FALL":{MEAN:7.2},"GENETIC COLOR":{MEAN:7.6},"LEAF TEXTURE":{MEAN:6.8},"DENSITY SPRING":{MEAN:7.2},"DISEASES Dollar spot":{MEAN:7.1},"DISEASES Crown rust":{MEAN:7.4}}},
+      {name:"FIESTA V",     ca:true, data:{"QUALITY RATINGS":{MEAN:6.9,MA1:6.8,NJ1:7.0,OH1:6.8,OR1:7.1,VA1:6.9,WI1:6.7},"QUALITY SPRING":{MEAN:7.2},"QUALITY SUMMER":{MEAN:6.2},"QUALITY FALL":{MEAN:7.1},"GENETIC COLOR":{MEAN:7.5},"LEAF TEXTURE":{MEAN:6.7},"DENSITY SPRING":{MEAN:7.1},"DISEASES Dollar spot":{MEAN:7.0},"DISEASES Crown rust":{MEAN:7.3}}},
+      {name:"PARAGON GLS",  ca:false,data:{"QUALITY RATINGS":{MEAN:6.8,MA1:6.7,NJ1:6.9,OH1:6.8,OR1:7.0,VA1:6.8,WI1:6.6},"QUALITY SPRING":{MEAN:7.1},"QUALITY SUMMER":{MEAN:6.1},"QUALITY FALL":{MEAN:7.0},"GENETIC COLOR":{MEAN:7.4},"LEAF TEXTURE":{MEAN:6.6},"DENSITY SPRING":{MEAN:7.0},"DISEASES Dollar spot":{MEAN:6.9},"DISEASES Crown rust":{MEAN:7.2}}},
+      {name:"LINN",         ca:true, data:{"QUALITY RATINGS":{MEAN:6.7,MA1:6.6,NJ1:6.8,OH1:6.7,OR1:6.9,VA1:6.7,WI1:6.5},"QUALITY SPRING":{MEAN:7.0},"QUALITY SUMMER":{MEAN:6.0},"QUALITY FALL":{MEAN:6.9},"GENETIC COLOR":{MEAN:7.2},"LEAF TEXTURE":{MEAN:6.5},"DENSITY SPRING":{MEAN:6.9},"DISEASES Dollar spot":{MEAN:6.8},"DISEASES Crown rust":{MEAN:7.1}}},
+      {name:"SILVERDOLLAR", ca:true, data:{"QUALITY RATINGS":{MEAN:6.5,MA1:6.4,NJ1:6.6,OH1:6.5,OR1:6.7,VA1:6.5,WI1:6.3},"QUALITY SPRING":{MEAN:6.8},"QUALITY SUMMER":{MEAN:5.8},"QUALITY FALL":{MEAN:6.7},"GENETIC COLOR":{MEAN:7.0},"LEAF TEXTURE":{MEAN:6.3},"DENSITY SPRING":{MEAN:6.7},"DISEASES Dollar spot":{MEAN:6.6},"DISEASES Crown rust":{MEAN:6.9}}},
+      {name:"TRANSIST",     ca:true, data:{"QUALITY RATINGS":{MEAN:6.4,MA1:6.3,NJ1:6.5,OH1:6.4,OR1:6.6,VA1:6.4,WI1:6.2},"QUALITY SPRING":{MEAN:6.7},"QUALITY SUMMER":{MEAN:5.7},"QUALITY FALL":{MEAN:6.6},"GENETIC COLOR":{MEAN:6.9},"LEAF TEXTURE":{MEAN:6.2},"DENSITY SPRING":{MEAN:6.6},"DISEASES Dollar spot":{MEAN:6.5},"DISEASES Crown rust":{MEAN:6.8}}},
+    ],
+    lsdValues:{"QUALITY RATINGS":0.3},
+    _demo:true,
+  },
+};
+
+const CULTIVAR_INDEX = {
+  "MIDNIGHT":               [{trialId:"kb17",species:"Kentucky Bluegrass",mean:6.2,ca:true},{trialId:"kb11",species:"Kentucky Bluegrass",mean:null,ca:true},{trialId:"kb05",species:"Kentucky Bluegrass",mean:null,ca:true}],
+  "AFTER MIDNIGHT":         [{trialId:"kb17",species:"Kentucky Bluegrass",mean:6.4,ca:true},{trialId:"kb11",species:"Kentucky Bluegrass",mean:null,ca:true}],
+  "STARR (GO-2628)":        [{trialId:"kb17",species:"Kentucky Bluegrass",mean:6.6,ca:true}],
+  "CLOUD (GO-2425)":        [{trialId:"kb17",species:"Kentucky Bluegrass",mean:6.5,ca:true}],
+  "ELECTRIC (PST-K11-118)": [{trialId:"kb17",species:"Kentucky Bluegrass",mean:6.3,ca:true}],
+  "SKYE":                   [{trialId:"kb17",species:"Kentucky Bluegrass",mean:6.3,ca:true},{trialId:"kb11",species:"Kentucky Bluegrass",mean:null,ca:true}],
+  "BLUE DEVIL":             [{trialId:"kb17",species:"Kentucky Bluegrass",mean:6.1,ca:true},{trialId:"kb11",species:"Kentucky Bluegrass",mean:null,ca:true}],
+  "KENBLUE":                [{trialId:"kb17",species:"Kentucky Bluegrass",mean:5.0,ca:true},{trialId:"kb11",species:"Kentucky Bluegrass",mean:null,ca:true},{trialId:"kb05",species:"Kentucky Bluegrass",mean:null,ca:true}],
+  "BARON":                  [{trialId:"kb11",species:"Kentucky Bluegrass",mean:null,ca:true},{trialId:"kb05",species:"Kentucky Bluegrass",mean:null,ca:true}],
+  "NUGLADE":                [{trialId:"kb11",species:"Kentucky Bluegrass",mean:null,ca:true},{trialId:"kb05",species:"Kentucky Bluegrass",mean:null,ca:true}],
+  "ACCENT II":              [{trialId:"pr22",species:"Perennial Ryegrass",mean:7.1,ca:true},{trialId:"pr16",species:"Perennial Ryegrass",mean:null,ca:true}],
+  "BRIGHTSTAR SLT":         [{trialId:"pr22",species:"Perennial Ryegrass",mean:7.0,ca:true},{trialId:"pr16",species:"Perennial Ryegrass",mean:null,ca:true}],
+  "FIESTA V":               [{trialId:"pr22",species:"Perennial Ryegrass",mean:6.9,ca:true},{trialId:"pr16",species:"Perennial Ryegrass",mean:null,ca:true}],
+  "LINN":                   [{trialId:"pr22",species:"Perennial Ryegrass",mean:6.7,ca:true},{trialId:"pr16",species:"Perennial Ryegrass",mean:null,ca:true}],
+  "FALCON V":               [{trialId:"tf18",species:"Tall Fescue",mean:null,ca:true},{trialId:"tf12",species:"Tall Fescue",mean:null,ca:true}],
+  "ECLIPSE":                [{trialId:"tf18",species:"Tall Fescue",mean:null,ca:true},{trialId:"tf12",species:"Tall Fescue",mean:null,ca:true}],
+  "CELEBRATION":            [{trialId:"bg19",species:"Bermudagrass",mean:null,ca:true},{trialId:"bg13",species:"Bermudagrass",mean:null,ca:true}],
+  "PATRIOT":                [{trialId:"bg13",species:"Bermudagrass",mean:null,ca:true},{trialId:"bg07",species:"Bermudagrass",mean:null,ca:true}],
+  "TIFWAY":                 [{trialId:"bg07",species:"Bermudagrass",mean:null,ca:true},{trialId:"bg02",species:"Bermudagrass",mean:null,ca:true}],
+  "MEYER":                  [{trialId:"zg19",species:"Zoysiagrass",mean:null,ca:true},{trialId:"zg13",species:"Zoysiagrass",mean:null,ca:true}],
+  "EMERALD":                [{trialId:"zg19",species:"Zoysiagrass",mean:null,ca:true},{trialId:"zg13",species:"Zoysiagrass",mean:null,ca:true}],
+  "PALISADES":              [{trialId:"zg19",species:"Zoysiagrass",mean:null,ca:true},{trialId:"zg13",species:"Zoysiagrass",mean:null,ca:true}],
+  "FLORATAM":               [{trialId:"sa23",species:"St. Augustinegrass",mean:null,ca:true},{trialId:"sa16",species:"St. Augustinegrass",mean:null,ca:true}],
+  "PALMETTO":               [{trialId:"sa23",species:"St. Augustinegrass",mean:null,ca:true},{trialId:"sa16",species:"St. Augustinegrass",mean:null,ca:true}],
+};
+
+// ── UI helpers ────────────────────────────────────────────────────────────
+function getRankings(cultivars, variable, site = "MEAN") {
+  let scored = cultivars.map(c => ({ name: c.name, val: c.data?.[variable]?.[site] ?? null })).filter(x => x.val !== null);
+  const fallback = scored.length === 0 && site !== "MEAN";
+  if (fallback) scored = cultivars.map(c => ({ name: c.name, val: c.data?.[variable]?.MEAN ?? null })).filter(x => x.val !== null);
+  scored.sort((a, b) => b.val - a.val);
+  const ranks = {};
+  scored.forEach((c, i) => { ranks[c.name] = i + 1; });
+  return { ranks, total: scored.length, fallback };
+}
+function isTop(val, all, lsd) { return lsd && all.length ? (Math.max(...all) - val) <= lsd : false; }
+function color(v, max = 9) { const p = v / max; return p >= 0.78 ? "#22c55e" : p >= 0.65 ? "#84cc16" : p >= 0.55 ? "#eab308" : p >= 0.44 ? "#f97316" : "#ef4444"; }
+
+function Bar({ value, max = 9, compact = false }) {
+  return <div style={{ display:"flex", alignItems:"center", gap:"6px", width:"100%" }}>
+    <div style={{ flex:1, background:"#0f172a", borderRadius:"4px", height:compact?"5px":"9px", overflow:"hidden" }}>
+      <div style={{ width: Math.min(100,(value/max)*100) + "%", height:"100%", background:color(value,max), borderRadius:"4px", transition:"width .3s" }}/>
+    </div>
+    {!compact && <span style={{ fontSize:"13px", fontWeight:700, color:color(value,max), minWidth:"28px", textAlign:"right" }}>{value.toFixed(1)}</span>}
+  </div>;
+}
+function Rank({ rank, total }) {
+  const p = rank / total, bg = p <= 0.25 ? "#16a34a" : p <= 0.5 ? "#65a30d" : p <= 0.75 ? "#d97706" : "#dc2626";
+  return <span style={{ background:bg, color:"#fff", borderRadius:"999px", fontSize:"10px", fontWeight:700, padding:"2px 7px", whiteSpace:"nowrap" }}>#{rank}/{total}</span>;
+}
+function Tag({ label, color: c = "#334155" }) {
+  return <span style={{ background:c, color:"#fff", borderRadius:"4px", fontSize:"10px", fontWeight:600, padding:"2px 6px" }}>{label}</span>;
+}
+
+
+// ── Proxy diagnostic component ───────────────────────────────────────────
+function ProxyTest() {
+  const [state, setState] = useState("idle"); // idle | testing | done
+  const [results, setResults] = useState([]);
+
+  const TEST_URLS = [
+    // A known-good NTEP text file (5-year KBG progress report, cited in literature)
+    "https://ntep.org/data/kb17/kb17_21-5/kb1721t08.txt",
+    // A known-good NTEP text file from kb05
+    "https://ntep.org/data/kb05/kb05_09-10/kb0509t08.txt",
+  ];
+
+  const run = async () => {
+    setState("testing");
+    setResults([]);
+    const out = [];
+    for (const url of TEST_URLS) {
+      const r = await testProxy(url);
+      const preview = r.ok ? r.text.substring(0, 120).replace(/
+/g," ") : r.text;
+      out.push({ url, ok: r.ok, preview });
+      setResults([...out]);
+    }
+    setState("done");
+  };
+
+  return (
+    <div>
+      <button onClick={run} disabled={state === "testing"}
+        style={{background:"#1e293b",border:"1px solid #334155",color:"#94a3b8",borderRadius:"6px",padding:"6px 12px",fontSize:"12px",fontWeight:600,cursor:"pointer",marginBottom:"8px"}}>
+        {state === "testing" ? "Testing..." : "Test proxy now"}
+      </button>
+      {results.map((r, i) => (
+        <div key={i} style={{background:"#0f172a",borderRadius:"6px",padding:"8px",marginBottom:"5px",fontSize:"11px"}}>
+          <div style={{color: r.ok ? "#22c55e" : "#ef4444",fontWeight:700,marginBottom:"3px"}}>
+            {r.ok ? "OK" : "FAIL"}: {r.url.replace("https://ntep.org/data/","")}
+          </div>
+          <div style={{color:"#475569",fontFamily:"monospace",wordBreak:"break-all"}}>{r.preview}</div>
+        </div>
+      ))}
+      {state === "done" && results.every(r => !r.ok) && (
+        <div style={{background:"#1c0909",border:"1px solid #7f1d1d",borderRadius:"6px",padding:"8px",fontSize:"11px",color:"#fca5a5",marginTop:"5px",lineHeight:"1.7"}}>
+          Both tests failed. This usually means the Apps Script needs to be updated or redeployed. Make sure the script only contains the simple doGet function (no CacheService) and is deployed as "Execute as: Me, Who has access: Anyone".
+        </div>
+      )}
+      {state === "done" && results.some(r => r.ok) && (
+        <div style={{background:"#0a1f0a",border:"1px solid #166534",borderRadius:"6px",padding:"8px",fontSize:"11px",color:"#86efac",marginTop:"5px"}}>
+          Proxy is working. If trials still fail to load, the subfolder may need a manual override.
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Settings modal ───────────────────────────────────────────────────────
+function SettingsModal({ sfOverrides, setSfOverrides, onClose, currentId }) {
+  const [draft, setDraft] = useState(sfOverrides[currentId] || "");
+  const trial = currentId ? TRIALS.find(t => t.id === currentId) : null;
+  const patterns = trial ? guessPatterns(trial.id, trial.dataYears).map(p => p.subfolder) : [];
+  const save = () => {
+    if (currentId) setSfOverrides(p => ({ ...p, [currentId]: draft.trim() || undefined }));
+    onClose();
+  };
+  return (
+    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.8)",zIndex:100,display:"flex",alignItems:"flex-end"}}>
+      <div style={{background:"#1e293b",width:"100%",borderRadius:"14px 14px 0 0",padding:"20px 16px 32px",maxHeight:"85vh",overflowY:"auto"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"16px"}}>
+          <span style={{fontWeight:800,fontSize:"16px",color:"#fff"}}>Settings</span>
+          <button onClick={onClose} style={{background:"none",border:"none",color:"#64748b",fontSize:"22px",cursor:"pointer",lineHeight:1}}>x</button>
+        </div>
+        {currentId && (
+          <div style={{marginBottom:"18px"}}>
+            <div style={{fontSize:"12px",fontWeight:700,color:"#94a3b8",textTransform:"uppercase",letterSpacing:".5px",marginBottom:"6px"}}>
+              Subfolder Override -- {currentId}
+            </div>
+            <div style={{fontSize:"11px",color:"#475569",lineHeight:"1.7",marginBottom:"8px"}}>
+              Auto-guesses: {patterns.map((p,i) => <code key={i} style={{display:"inline-block",background:"#0f172a",color:"#64748b",borderRadius:"4px",padding:"1px 6px",margin:"2px 3px 2px 0",fontSize:"10px"}}>{p}</code>)}
+              <br/><br/>
+              If still failing, browse <strong style={{color:"#93c5fd"}}>ntep.org/data/{currentId}/</strong> and paste the correct subfolder here.
+            </div>
+            <input value={draft} onChange={e => setDraft(e.target.value)}
+              placeholder={"e.g. " + (patterns[0] || currentId + "_22-5")}
+              style={{width:"100%",background:"#0f172a",border:"1px solid #334155",color:"#e2e8f0",borderRadius:"7px",padding:"10px",fontSize:"13px",outline:"none",boxSizing:"border-box"}}/>
+          </div>
+        )}
+        <div style={{marginBottom:"18px"}}>
+          <div style={{fontSize:"12px",fontWeight:700,color:"#94a3b8",textTransform:"uppercase",letterSpacing:".5px",marginBottom:"6px"}}>Cache</div>
+          <div style={{fontSize:"11px",color:"#475569",marginBottom:"8px"}}>Trial data stored locally for 30 days for instant re-loading.</div>
+          <div style={{display:"flex",gap:"7px",flexWrap:"wrap"}}>
+            {currentId && <button onClick={() => { cacheClear(currentId); onClose(); }} style={{background:"#1c0909",border:"1px solid #7f1d1d",color:"#fca5a5",borderRadius:"6px",padding:"6px 11px",fontSize:"12px",fontWeight:600,cursor:"pointer"}}>Clear: {currentId}</button>}
+            <button onClick={() => { TRIALS.forEach(t => cacheClear(t.id)); onClose(); }} style={{background:"#1c1009",border:"1px solid #92400e",color:"#fcd34d",borderRadius:"6px",padding:"6px 11px",fontSize:"12px",fontWeight:600,cursor:"pointer"}}>Clear all caches</button>
+          </div>
+        </div>
+        {/* Proxy Diagnostic */}
+        <div style={{marginBottom:"18px"}}>
+          <div style={{fontSize:"12px",fontWeight:700,color:"#94a3b8",textTransform:"uppercase",letterSpacing:".5px",marginBottom:"6px"}}>Proxy Diagnostic</div>
+          <div style={{fontSize:"11px",color:"#475569",marginBottom:"8px"}}>
+            Tests whether your Apps Script proxy can reach NTEP. If this fails, data loading will not work.
+          </div>
+          <ProxyTest/>
+        </div>
+
+        <div style={{display:"flex",gap:"8px"}}>
+          <button onClick={save} style={{flex:1,background:"#22c55e",border:"none",color:"#000",borderRadius:"8px",padding:"12px",fontWeight:700,fontSize:"14px",cursor:"pointer"}}>Save and Close</button>
+          <button onClick={onClose} style={{background:"#334155",border:"none",color:"#94a3b8",borderRadius:"8px",padding:"12px 16px",fontSize:"14px",cursor:"pointer"}}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Main App ──────────────────────────────────────────────────────────────
+function App() {
+  const [tab,       setTab]       = useState("trial");
+  const [trial,     setTrial]     = useState(null);
+  const [selId,     setSelId]     = useState(null);
+  const [loading,   setLoading]   = useState(false);
+  const [progress,  setProgress]  = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const [cacheAge,  setCacheAge]  = useState(null);
+  const [trSearch,  setTrSearch]  = useState("");
+  const [cvSearch,  setCvSearch]  = useState("");
+  const [glSearch,  setGlSearch]  = useState("");
+  const [vars,      setVars]      = useState(["QUALITY RATINGS"]);
+  const [site,      setSite]      = useState("MEAN");
+  const [sort,      setSort]      = useState("QUALITY RATINGS");
+  const [pinned,    setPinned]    = useState(null);
+  const [compared,  setCompared]  = useState([]);
+  const [showNC,    setShowNC]    = useState(true);
+  const [selSp,     setSelSp]     = useState(null);
+  const [sfOv,      setSfOv]      = useState({});
+  const [showSet,   setShowSet]   = useState(false);
+  const [aiQ,       setAiQ]       = useState("");
+  const [aiR,       setAiR]       = useState("");
+  const [aiLoad,    setAiLoad]    = useState(false);
+  const [aiOpen,    setAiOpen]    = useState(false);
+
+  useEffect(() => {
+    try { const s = localStorage.getItem("ntep_sf"); if (s) setSfOv(JSON.parse(s)); } catch(_) {}
+  }, []);
+  useEffect(() => {
+    try { localStorage.setItem("ntep_sf", JSON.stringify(sfOv)); } catch(_) {}
+  }, [sfOv]);
+
+  const doLoad = useCallback(async (id, pinName = null, forceRefresh = false) => {
+    setLoading(true);
+    setTrial(null);
+    setLoadError(null);
+    setProgress(null);
+    setCacheAge(null);
+    setCompared([]);
+    setSite("MEAN");
+    setPinned(pinName);
+
+    // 1. Check localStorage cache
+    if (!forceRefresh) {
+      const hit = cacheRead(id);
+      if (hit) {
+        setTrial(hit.data);
+        setCacheAge(hit.ageMs);
+        setVars([hit.data.variables?.[0] || "QUALITY RATINGS"]);
+        setSort(hit.data.variables?.[0] || "QUALITY RATINGS");
+        setLoading(false);
+        return;
+      }
+    }
+
+    // 2. Try live fetch from NTEP via proxy
+    const meta = TRIALS.find(t => t.id === id);
+    if (meta) {
+      try {
+        const data = await loadLive(meta, sfOv[id] || null, forceRefresh, p => setProgress(p));
+        cacheWrite(id, data);
+        setTrial(data);
+        setVars([data.variables[0] || "QUALITY RATINGS"]);
+        setSort(data.variables[0] || "QUALITY RATINGS");
+        setLoading(false);
+        return;
+      } catch (err) {
+        setLoadError(err.message);
+      }
+    }
+
+    // 3. Demo fallback for kb17 / pr22 only
+    if (DEMO[id]) {
+      setTrial(DEMO[id]);
+      setVars(["QUALITY RATINGS"]);
+      setSort("QUALITY RATINGS");
+    }
+    setLoading(false);
+  }, [sfOv]);
+
+  // ── Derived data ──
+  const filtered = useMemo(() => {
+    if (!trial) return [];
+    let list = trial.cultivars;
+    if (!showNC) list = list.filter(c => c.ca);
+    if (cvSearch.trim()) {
+      const q = cvSearch.toLowerCase();
+      list = list.filter(c => c.name.toLowerCase().includes(q));
+    }
+    return [...list].sort((a, b) => (b.data?.[sort]?.[site] ?? -1) - (a.data?.[sort]?.[site] ?? -1));
+  }, [trial, showNC, cvSearch, sort, site]);
+
+  const displayList = useMemo(() => {
+    if (!pinned) return filtered;
+    const p = filtered.find(c => c.name === pinned);
+    return p ? [p, ...filtered.filter(c => c.name !== pinned)] : filtered;
+  }, [filtered, pinned]);
+
+  const glResults = useMemo(() => {
+    const q = glSearch.trim().toLowerCase();
+    if (q.length < 2) return [];
+    return Object.entries(CULTIVAR_INDEX)
+      .filter(([n]) => n.toLowerCase().includes(q))
+      .sort((a, b) => {
+        const ad = a[1].some(x => x.mean !== null), bd = b[1].some(x => x.mean !== null);
+        return ad === bd ? a[0].localeCompare(b[0]) : ad ? -1 : 1;
+      });
+  }, [glSearch]);
+
+  const trList = useMemo(() => {
+    const q = trSearch.toLowerCase();
+    return TRIALS.filter(t => t.label.toLowerCase().includes(q) || t.species.toLowerCase().includes(q));
+  }, [trSearch]);
+
+  const spTrials = useMemo(() => selSp ? TRIALS.filter(t => t.species === selSp) : [], [selSp]);
+
+  // ── AI ──
+  const askAI = async () => {
+    if (!aiQ.trim()) return;
+    setAiLoad(true); setAiR("");
+    try {
+      const ctx = trial
+        ? "Trial: " + trial.trialLabel + ". " +
+          (trial._live ? "Live (" + trial._tablesLoaded + " tables, subfolder " + trial._subfolder + ")."
+            : trial._demo ? "Demo data." : "Cached.") +
+          " Top cultivars: " + trial.cultivars.slice(0,6).map(c => c.name + "=" + (c.data["QUALITY RATINGS"]?.MEAN ?? "?")).join(", ")
+        : "No trial loaded.";
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-6", max_tokens: 1000,
+          system: "You are an expert turfgrass scientist interpreting NTEP trial data. Ratings 1-9 (9=ideal). Be concise. Context: " + ctx,
+          messages: [{ role: "user", content: aiQ }]
+        })
+      });
+      const d = await res.json();
+      setAiR(d.content?.[0]?.text || "No response.");
+    } catch(_) { setAiR("Error reaching AI."); }
+    setAiLoad(false);
+  };
+
+  // ── Small UI helpers ──
+  const Pill = ({ active, onClick, label }) => (
+    <button onClick={onClick} style={{padding:"3px 8px",borderRadius:"5px",fontSize:"11px",fontWeight:600,cursor:"pointer",border:active?"2px solid #22c55e":"1px solid #334155",background:active?"#14532d20":"#0f172a",color:active?"#22c55e":"#64748b"}}>
+      {label}
+    </button>
+  );
+
+  // ── Cultivar card ──
+  const Card = useCallback(({ c }) => {
+    const isPinned  = c.name === pinned;
+    const isCmp     = compared.includes(c.name);
+    const allM      = trial.cultivars.map(x => x.data?.["QUALITY RATINGS"]?.[site]).filter(Boolean);
+    const lsd       = trial.lsdValues?.["QUALITY RATINGS"] || 0;
+    const isTopGrp  = isTop(c.data?.["QUALITY RATINGS"]?.[site], allM, lsd);
+
+    return (
+      <div style={{position:isPinned?"sticky":"relative",top:isPinned?0:undefined,zIndex:isPinned?20:1,background:isPinned?"#081810":"#1e293b",borderRadius:"9px",padding:"11px 12px",border:isPinned?"2px solid #22c55e":isCmp?"2px solid #3b82f6":"1px solid #334155",boxShadow:isPinned?"0 6px 24px rgba(0,0,0,.7)":"none"}}>
+        {/* Card header */}
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:"7px",marginBottom:"7px"}}>
+          <div style={{flex:1,minWidth:0}}>
+            <div style={{display:"flex",alignItems:"center",gap:"5px",flexWrap:"wrap"}}>
+              {isPinned && <span style={{fontSize:"11px",color:"#22c55e"}}>[PIN]</span>}
+              <span style={{fontWeight:700,fontSize:"13px",color:isPinned?"#22c55e":"#f1f5f9",wordBreak:"break-word"}}>{c.name}</span>
+              {isTopGrp && <Tag label="Top Group" color="#15803d"/>}
+              {!c.ca      && <Tag label="Non-commercial" color="#475569"/>}
+            </div>
+            {(() => {
+              const { ranks, total, fallback } = getRankings(trial.cultivars, sort, site);
+              if (!total) return null;
+              return <div style={{marginTop:"2px",fontSize:"10px",color:"#475569"}}>Rank by {sort.split(" ").pop()}{fallback ? " (mean)" : ""}: <Rank rank={ranks[c.name] || 1} total={total}/></div>;
+            })()}
+          </div>
+          <div style={{display:"flex",gap:"3px",flexShrink:0}}>
+            <button onClick={() => setPinned(isPinned ? null : c.name)}
+              title={isPinned ? "Unpin" : "Pin to top while scrolling"}
+              style={{background:isPinned?"#14532d":"#0f172a",border:"1px solid",borderColor:isPinned?"#22c55e":"#334155",color:isPinned?"#22c55e":"#475569",borderRadius:"5px",padding:"4px 7px",cursor:"pointer",fontSize:"11px",fontWeight:600}}>
+              {isPinned ? "Unpin" : "Pin"}
+            </button>
+            <button onClick={() => setCompared(p => isCmp ? p.filter(x => x !== c.name) : [...p, c.name])}
+              style={{background:isCmp?"#0f2337":"#0f172a",border:"1px solid",borderColor:isCmp?"#3b82f6":"#334155",color:isCmp?"#60a5fa":"#475569",borderRadius:"5px",padding:"4px 7px",cursor:"pointer",fontSize:"11px",fontWeight:600}}>
+              {isCmp ? "Comparing" : "Compare"}
+            </button>
+          </div>
+        </div>
+
+        {/* Score bars */}
+        <div style={{display:"flex",flexDirection:"column",gap:"6px"}}>
+          {vars.map(v => {
+            const val = c.data?.[v]?.[site] ?? (site !== "MEAN" ? c.data?.[v]?.MEAN : null);
+            if (val == null) return null;
+            const { ranks, total, fallback } = getRankings(trial.cultivars, v, site);
+            return (
+              <div key={v}>
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"2px"}}>
+                  <span style={{fontSize:"11px",color:"#94a3b8"}}>
+                    {v.replace("DISEASES ", "D: ").replace("QUALITY ", "").replace("DENSITY ", "")}
+                    {fallback && <span style={{color:"#475569",fontSize:"10px"}}> (mean)</span>}
+                  </span>
+                  <div style={{display:"flex",alignItems:"center",gap:"4px"}}>
+                    {total > 0 && ranks[c.name] && <Rank rank={ranks[c.name]} total={total}/>}
+                    <span style={{fontSize:"13px",fontWeight:700,color:color(val)}}>{val.toFixed(1)}</span>
+                  </div>
+                </div>
+                <Bar value={val}/>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Per-site breakdown */}
+        {trial.sites.length > 2 && vars.length > 0 && (
+          <details style={{marginTop:"7px"}}>
+            <summary style={{fontSize:"10px",color:"#475569",cursor:"pointer",userSelect:"none"}}>All site scores</summary>
+            <div style={{marginTop:"6px",display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(62px,1fr))",gap:"3px"}}>
+              {trial.sites.filter(s => s !== "MEAN").map(s => {
+                const v = c.data?.[vars[0]]?.[s];
+                if (v == null) return null;
+                return (
+                  <div key={s} style={{background:"#0f172a",borderRadius:"5px",padding:"4px 5px",textAlign:"center"}}>
+                    <div style={{fontSize:"9px",color:"#475569"}}>{s}</div>
+                    <div style={{fontSize:"13px",fontWeight:700,color:color(v)}}>{v.toFixed(1)}</div>
+                    <Bar value={v} compact/>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+        )}
+      </div>
+    );
+  }, [pinned, compared, trial, site, vars, sort]);
+
+  // ── Render ──
+  const PAD = {padding:"13px",maxWidth:"880px",margin:"0 auto"};
+
+  return (
+    <div style={{fontFamily:'"Segoe UI",system-ui,sans-serif',background:"#0f172a",color:"#e2e8f0",height:"100dvh",display:"flex",flexDirection:"column",overflow:"hidden"}}>
+      {showSet && <SettingsModal sfOverrides={sfOv} setSfOverrides={setSfOv} onClose={() => setShowSet(false)} currentId={selId}/>}
+
+      {/* Header */}
+      <header style={{background:"linear-gradient(135deg,#1e3a5f,#0d2137)",borderBottom:"2px solid #22c55e",padding:"11px 14px",display:"flex",alignItems:"center",justifyContent:"space-between",gap:"8px",flexShrink:0}}>
+        <div style={{display:"flex",alignItems:"center",gap:"9px"}}>
+          <div style={{width:"28px",height:"28px",background:"#22c55e",borderRadius:"6px",display:"flex",alignItems:"center",justifyContent:"center",fontSize:"16px",fontWeight:800,color:"#000"}}>N</div>
+          <div>
+            <div style={{fontWeight:800,fontSize:"15px",color:"#fff",lineHeight:1}}>NTEP Explorer</div>
+            <div style={{fontSize:"10px",color:"#22c55e",marginTop:"1px"}}>Live data enabled</div>
+          </div>
+        </div>
+        <div style={{display:"flex",gap:"6px"}}>
+          <button onClick={() => setShowSet(true)} style={{background:"#1e293b",border:"1px solid #334155",color:"#94a3b8",borderRadius:"7px",padding:"6px 12px",fontSize:"12px",fontWeight:600,cursor:"pointer"}}>Settings</button>
+          <button onClick={() => setAiOpen(v => !v)} style={{background:aiOpen?"#22c55e":"transparent",border:"1px solid #22c55e",color:aiOpen?"#000":"#22c55e",borderRadius:"7px",padding:"6px 12px",fontSize:"12px",fontWeight:600,cursor:"pointer"}}>AI {aiOpen?"^":"v"}</button>
+        </div>
+      </header>
+
+      {/* AI panel */}
+      {aiOpen && (
+        <div style={{background:"#1e293b",borderBottom:"1px solid #334155",padding:"10px 13px",flexShrink:0}}>
+          <div style={{display:"flex",gap:"7px"}}>
+            <input value={aiQ} onChange={e => setAiQ(e.target.value)} onKeyDown={e => e.key === "Enter" && askAI()}
+              placeholder="Ask about cultivars, LSD, disease resistance..."
+              style={{flex:1,background:"#0f172a",border:"1px solid #334155",color:"#e2e8f0",borderRadius:"7px",padding:"8px 10px",fontSize:"13px",outline:"none"}}/>
+            <button onClick={askAI} disabled={aiLoad}
+              style={{background:"#22c55e",border:"none",color:"#000",borderRadius:"7px",padding:"8px 12px",fontWeight:700,cursor:"pointer",fontSize:"13px",flexShrink:0}}>
+              {aiLoad ? "..." : "Ask"}
+            </button>
+          </div>
+          {aiR && <div style={{marginTop:"8px",background:"#0f172a",borderRadius:"7px",padding:"10px",fontSize:"13px",lineHeight:"1.6",color:"#cbd5e1",maxHeight:"140px",overflowY:"auto"}}>{aiR}</div>}
+        </div>
+      )}
+
+      {/* Tabs */}
+      <div style={{display:"flex",background:"#1e293b",borderBottom:"1px solid #334155",flexShrink:0}}>
+        {[["trial","By Trial"],["cultivar","By Cultivar"],["species","By Species"]].map(([id,label]) => (
+          <button key={id} onClick={() => setTab(id)} style={{flex:1,padding:"10px 5px",background:tab===id?"#0f172a":"transparent",color:tab===id?"#22c55e":"#64748b",border:"none",borderBottom:tab===id?"2px solid #22c55e":"2px solid transparent",cursor:"pointer",fontSize:"11px",fontWeight:tab===id?700:500}}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {/* Scrollable body -- THIS div is the sticky scroll container */}
+      <div style={{flex:1,overflowY:"auto",overflowX:"hidden"}}>
+
+        {/* ===== BY TRIAL ===== */}
+        {tab === "trial" && (
+          <div style={PAD}>
+
+            {/* Error state after failed load */}
+            {!trial && !loading && loadError && (
+              <div style={{background:"#1c0909",border:"1px solid #7f1d1d",borderRadius:"9px",padding:"14px",fontSize:"12px",color:"#fca5a5",lineHeight:"1.7",whiteSpace:"pre-wrap",marginBottom:"12px"}}>
+                <strong>Load failed:</strong>{"\n"}{loadError}
+                <div style={{marginTop:"10px",display:"flex",gap:"7px",flexWrap:"wrap"}}>
+                  <button onClick={() => setShowSet(true)} style={{background:"#7f1d1d",border:"none",color:"#fca5a5",borderRadius:"5px",padding:"5px 10px",fontSize:"11px",fontWeight:600,cursor:"pointer"}}>
+                    Settings (subfolder override)
+                  </button>
+                  <button onClick={() => { setLoadError(null); setSelId(null); }} style={{background:"#334155",border:"none",color:"#94a3b8",borderRadius:"5px",padding:"5px 10px",fontSize:"11px",fontWeight:600,cursor:"pointer"}}>
+                    Back to trial list
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Trial list */}
+            {!trial && !loading && !loadError && (
+              <div>
+                <input value={trSearch} onChange={e => setTrSearch(e.target.value)}
+                  placeholder="Search trials..."
+                  style={{width:"100%",background:"#1e293b",border:"1px solid #334155",color:"#e2e8f0",borderRadius:"8px",padding:"11px 13px",fontSize:"14px",outline:"none",boxSizing:"border-box",marginBottom:"12px"}}/>
+                {ALL_SPECIES.map(sp => {
+                  const ts = trList.filter(t => t.species === sp);
+                  if (!ts.length) return null;
+                  return (
+                    <div key={sp} style={{marginBottom:"12px"}}>
+                      <div style={{fontSize:"10px",fontWeight:700,color:"#475569",textTransform:"uppercase",letterSpacing:".7px",marginBottom:"4px"}}>{sp}</div>
+                      <div style={{display:"flex",flexDirection:"column",gap:"3px"}}>
+                        {ts.map(t => (
+                          <button key={t.id} onClick={() => { setSelId(t.id); doLoad(t.id); }}
+                            style={{background:"#1e293b",border:"1px solid #334155",color:"#e2e8f0",borderRadius:"8px",padding:"10px 12px",textAlign:"left",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",gap:"7px",fontSize:"13px"}}>
+                            <span style={{flex:1}}>{t.label}</span>
+                            <div style={{display:"flex",gap:"3px",flexShrink:0}}>
+                              {cacheHas(t.id) && <Tag label="cached" color="#1e3a5f"/>}
+                              {t.lowInput    && <Tag label="Low Input" color="#7c3aed"/>}
+                              {t.drought     && <Tag label="Drought"   color="#dc2626"/>}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Loading spinner */}
+            {loading && (
+              <div style={{padding:"30px 16px"}}>
+                <div style={{textAlign:"center",marginBottom:"16px"}}>
+                  <div style={{fontSize:"28px",marginBottom:"8px"}}>{progress?.pct >= 90 ? "..." : "Loading"}</div>
+                  <div style={{fontSize:"14px",color:"#94a3b8"}}>{progress?.label || "Starting..."}</div>
+                </div>
+                {progress?.pct != null && (
+                  <div style={{background:"#1e293b",borderRadius:"999px",height:"8px",overflow:"hidden",marginBottom:"10px"}}>
+                    <div style={{width:progress.pct + "%",height:"100%",background:"#22c55e",borderRadius:"999px",transition:"width .3s"}}/>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Loaded trial */}
+            {trial && !loading && (
+              <div>
+                {/* Trial header */}
+                <div style={{display:"flex",alignItems:"flex-start",gap:"9px",marginBottom:"11px"}}>
+                  <button onClick={() => { setTrial(null); setSelId(null); setTrSearch(""); setPinned(null); setCompared([]); setLoadError(null); setCacheAge(null); }}
+                    style={{background:"#1e293b",border:"1px solid #334155",color:"#94a3b8",borderRadius:"7px",padding:"7px 10px",cursor:"pointer",fontSize:"12px",flexShrink:0}}>
+                    Back
+                  </button>
+                  <div style={{flex:1}}>
+                    <div style={{display:"flex",alignItems:"center",gap:"6px",flexWrap:"wrap"}}>
+                      <span style={{fontWeight:800,fontSize:"14px",color:"#fff"}}>{trial.trialLabel}</span>
+                      {cacheAge != null
+                        ? <Tag label={"Cached " + humanAge(cacheAge)} color="#1e3a5f"/>
+                        : trial._live
+                        ? <Tag label={"Live - " + trial._tablesLoaded + " tables"} color="#166534"/>
+                        : trial._demo
+                        ? <Tag label="Demo data" color="#78350f"/>
+                        : null}
+                    </div>
+                    <div style={{fontSize:"11px",color:"#475569",marginTop:"2px"}}>{trial.cultivars.length} cultivars - {trial.dataYears}</div>
+                    {trial._subfolder && <div style={{fontSize:"10px",color:"#334155",marginTop:"1px"}}>{trial._umn ? "source: UMN NTEP database (" + trial._subfolder + ")" : "subfolder: " + trial._subfolder}</div>}
+                    <button onClick={() => { cacheClear(selId); doLoad(selId, null, true); }}
+                      style={{marginTop:"5px",background:"transparent",border:"1px solid #334155",color:"#64748b",borderRadius:"5px",padding:"3px 9px",fontSize:"10px",cursor:"pointer"}}>
+                      Refresh from NTEP
+                    </button>
+                  </div>
+                </div>
+
+                {/* Controls */}
+                <div style={{background:"#1e293b",borderRadius:"9px",padding:"11px",marginBottom:"10px",display:"flex",flexDirection:"column",gap:"9px"}}>
+                  <input value={cvSearch} onChange={e => setCvSearch(e.target.value)}
+                    placeholder="Filter cultivars..."
+                    style={{background:"#0f172a",border:"1px solid #334155",color:"#e2e8f0",borderRadius:"7px",padding:"8px 10px",fontSize:"13px",outline:"none",width:"100%",boxSizing:"border-box"}}/>
+                  <div>
+                    <div style={{fontSize:"10px",color:"#475569",fontWeight:700,textTransform:"uppercase",letterSpacing:".5px",marginBottom:"4px"}}>Site</div>
+                    <div style={{display:"flex",gap:"4px",flexWrap:"wrap"}}>
+                      {trial.sites.map(s => <Pill key={s} active={site===s} onClick={() => setSite(s)} label={s}/>)}
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{fontSize:"10px",color:"#475569",fontWeight:700,textTransform:"uppercase",letterSpacing:".5px",marginBottom:"4px"}}>Variables</div>
+                    <div style={{display:"flex",gap:"4px",flexWrap:"wrap"}}>
+                      {trial.variables.map(v => (
+                        <Pill key={v} active={vars.includes(v)}
+                          onClick={() => setVars(p => p.includes(v) ? p.filter(x => x !== v) : [...p, v])}
+                          label={v.replace("DISEASES ","D: ")}/>
+                      ))}
+                    </div>
+                  </div>
+                  <div style={{display:"flex",gap:"10px",flexWrap:"wrap",alignItems:"center"}}>
+                    <div style={{display:"flex",alignItems:"center",gap:"5px"}}>
+                      <span style={{fontSize:"11px",color:"#475569"}}>Sort:</span>
+                      <select value={sort} onChange={e => setSort(e.target.value)}
+                        style={{background:"#0f172a",border:"1px solid #334155",color:"#e2e8f0",borderRadius:"5px",padding:"3px 6px",fontSize:"11px"}}>
+                        {trial.variables.map(v => <option key={v} value={v}>{v}</option>)}
+                      </select>
+                    </div>
+                    <label style={{display:"flex",alignItems:"center",gap:"5px",fontSize:"11px",cursor:"pointer"}}>
+                      <input type="checkbox" checked={showNC} onChange={e => setShowNC(e.target.checked)}/>
+                      <span style={{color:"#94a3b8"}}>Show non-commercial</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Compare strip */}
+                {compared.length > 0 && (
+                  <div style={{background:"#0f2337",borderRadius:"9px",padding:"10px 12px",marginBottom:"9px",border:"1px solid #1e40af"}}>
+                    <div style={{fontSize:"10px",fontWeight:700,color:"#60a5fa",marginBottom:"5px"}}>COMPARING {compared.length}</div>
+                    <div style={{display:"flex",gap:"5px",flexWrap:"wrap",marginBottom:"7px"}}>
+                      {compared.map(cn => (
+                        <span key={cn} style={{background:"#1e40af",color:"#fff",borderRadius:"5px",padding:"3px 8px",fontSize:"11px",display:"flex",alignItems:"center",gap:"4px"}}>
+                          {cn}
+                          <button onClick={() => setCompared(p => p.filter(x => x !== cn))} style={{background:"none",border:"none",color:"#93c5fd",cursor:"pointer",fontSize:"13px",padding:0,lineHeight:1}}>x</button>
+                        </span>
+                      ))}
+                      <button onClick={() => setCompared([])} style={{background:"transparent",border:"1px solid #1e40af",color:"#60a5fa",borderRadius:"5px",padding:"3px 8px",fontSize:"11px",cursor:"pointer"}}>Clear</button>
+                    </div>
+                    <div style={{overflowX:"auto"}}>
+                      <table style={{width:"100%",borderCollapse:"collapse",fontSize:"11px",minWidth:"300px"}}>
+                        <thead>
+                          <tr>
+                            <th style={{textAlign:"left",padding:"4px 6px",color:"#475569",borderBottom:"1px solid #334155"}}>Cultivar</th>
+                            {vars.map(v => <th key={v} style={{textAlign:"center",padding:"4px 6px",color:"#475569",borderBottom:"1px solid #334155",whiteSpace:"nowrap"}}>{v.split(" ").pop()}</th>)}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {compared.map(cn => {
+                            const c = trial.cultivars.find(x => x.name === cn);
+                            if (!c) return null;
+                            return (
+                              <tr key={cn} style={{borderBottom:"1px solid #1e293b"}}>
+                                <td style={{padding:"4px 6px",fontWeight:600,color:cn===pinned?"#22c55e":"#e2e8f0",fontSize:"10px"}}>{cn}</td>
+                                {vars.map(v => {
+                                  const val = c.data?.[v]?.[site] ?? (site !== "MEAN" ? c.data?.[v]?.MEAN : null);
+                                  const { ranks, total } = getRankings(trial.cultivars, v, site);
+                                  return (
+                                    <td key={v} style={{padding:"4px 6px",textAlign:"center"}}>
+                                      {val != null
+                                        ? <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:"2px"}}>
+                                            <span style={{fontWeight:700,color:color(val)}}>{val.toFixed(1)}</span>
+                                            {total > 0 && ranks[cn] && <Rank rank={ranks[cn]} total={total}/>}
+                                          </div>
+                                        : <span style={{color:"#475569"}}>-</span>}
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {/* Cultivar cards */}
+                <div style={{display:"flex",flexDirection:"column",gap:"6px"}}>
+                  {displayList.length === 0 && <div style={{textAlign:"center",padding:"40px",color:"#475569"}}>No cultivars match</div>}
+                  {displayList.map(c => <Card key={c.name} c={c}/>)}
+                </div>
+
+                {/* Legend */}
+                <div style={{marginTop:"11px",background:"#1e293b",borderRadius:"9px",padding:"9px",fontSize:"10px",color:"#475569"}}>
+                  <span style={{color:"#94a3b8",fontWeight:600}}>Ratings 1-9 (9=ideal) -- </span>
+                  {[[">=7","Excellent","#22c55e"],["6-6.9","Good","#84cc16"],["5-5.9","Average","#eab308"],["<5","Below avg","#ef4444"]].map(([r,l,c]) => (
+                    <span key={r} style={{marginRight:"7px"}}><span style={{color:c}}>*</span> {r}={l}</span>
+                  ))}
+                  <div style={{marginTop:"4px"}}>Pin = sticks to top while scrolling -- Compare = side by side table -- Top Group = within LSD of leader</div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ===== BY CULTIVAR ===== */}
+        {tab === "cultivar" && (
+          <div style={PAD}>
+            <div style={{fontWeight:700,fontSize:"14px",color:"#fff",marginBottom:"2px"}}>Search All Trials by Cultivar</div>
+            <div style={{fontSize:"11px",color:"#475569",marginBottom:"11px"}}>{Object.keys(CULTIVAR_INDEX).length}+ cultivars across all trial generations</div>
+            <input value={glSearch} onChange={e => setGlSearch(e.target.value)}
+              placeholder="Type a cultivar name... (e.g. Midnight, Fiesta, Meyer)"
+              style={{width:"100%",background:"#1e293b",border:"1px solid #334155",color:"#e2e8f0",borderRadius:"8px",padding:"12px 13px",fontSize:"15px",outline:"none",boxSizing:"border-box",marginBottom:"11px"}}/>
+
+            {glSearch.length >= 2 && glResults.length === 0 && (
+              <div style={{background:"#1e293b",borderRadius:"9px",padding:"20px",textAlign:"center",color:"#475569"}}>No results for "{glSearch}"</div>
+            )}
+
+            {glResults.length > 0 && (
+              <div style={{display:"flex",flexDirection:"column",gap:"8px"}}>
+                {glResults.map(([name, apps]) => {
+                  const hasData = apps.some(a => a.mean !== null);
+                  return (
+                    <div key={name} style={{background:"#1e293b",borderRadius:"9px",padding:"12px 13px",border:"1px solid #334155"}}>
+                      <div style={{fontWeight:700,fontSize:"14px",color:"#f1f5f9",marginBottom:"2px"}}>{name}</div>
+                      <div style={{fontSize:"10px",color:"#475569",marginBottom:"8px"}}>
+                        {apps[0].species} -- {apps.length} trial{apps.length !== 1 ? "s" : ""}
+                        {hasData && <span style={{color:"#22c55e",marginLeft:"5px"}}>scores available</span>}
+                      </div>
+                      <div style={{display:"flex",flexDirection:"column",gap:"4px"}}>
+                        {apps.map(a => {
+                          const t = TRIALS.find(x => x.id === a.trialId);
+                          const isLoaded = trial?.trialId === a.trialId;
+                          return (
+                            <div key={a.trialId} style={{background:"#0f172a",borderRadius:"7px",padding:"8px 10px",display:"flex",alignItems:"center",justifyContent:"space-between",gap:"7px"}}>
+                              <div style={{flex:1,minWidth:0}}>
+                                <div style={{fontSize:"12px",color:"#cbd5e1",fontWeight:600}}>{t?.label || a.trialId}</div>
+                                {a.mean != null
+                                  ? <div style={{marginTop:"3px",display:"flex",alignItems:"center",gap:"7px"}}>
+                                      <span style={{fontSize:"10px",color:"#475569"}}>Quality mean:</span>
+                                      <span style={{fontSize:"13px",fontWeight:700,color:color(a.mean)}}>{a.mean.toFixed(1)}</span>
+                                      <div style={{flex:1,maxWidth:"60px"}}><Bar value={a.mean} compact/></div>
+                                    </div>
+                                  : <div style={{fontSize:"10px",color:"#334155",marginTop:"2px"}}>Load trial to see scores</div>}
+                              </div>
+                              <button onClick={() => { setTab("trial"); setSelId(a.trialId); doLoad(a.trialId, name); }}
+                                style={{background:isLoaded?"#14532d":"#1e293b",border:"1px solid",borderColor:isLoaded?"#22c55e":"#334155",color:isLoaded?"#22c55e":"#94a3b8",borderRadius:"6px",padding:"6px 10px",fontSize:"11px",fontWeight:600,cursor:"pointer",flexShrink:0,whiteSpace:"nowrap"}}>
+                                {isLoaded ? "Loaded" : "Load and Pin"}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {glSearch.length < 2 && (
+              <div style={{background:"#1e293b",borderRadius:"9px",padding:"13px"}}>
+                <div style={{fontWeight:600,fontSize:"13px",color:"#94a3b8",marginBottom:"7px"}}>How it works</div>
+                <div style={{fontSize:"12px",color:"#64748b",lineHeight:"1.8",marginBottom:"11px"}}>
+                  Search any cultivar across all NTEP trial generations. Hit "Load and Pin" to jump to that trial with the cultivar pinned at the top while you scroll and compare the others.
+                </div>
+                <div style={{display:"flex",gap:"5px",flexWrap:"wrap"}}>
+                  {["Midnight","Kenblue","Fiesta","Meyer","Celebration","Floratam","Eclipse","Patriot","Emerald","Accent"].map(s => (
+                    <button key={s} onClick={() => setGlSearch(s)} style={{background:"#0f172a",border:"1px solid #334155",color:"#64748b",borderRadius:"5px",padding:"4px 9px",fontSize:"11px",cursor:"pointer"}}>{s}</button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ===== BY SPECIES ===== */}
+        {tab === "species" && (
+          <div style={PAD}>
+            <div style={{fontWeight:700,fontSize:"14px",color:"#fff",marginBottom:"3px"}}>Browse by Species</div>
+            <div style={{fontSize:"11px",color:"#475569",marginBottom:"11px"}}>Low-input and drought trials listed separately.</div>
+            {!selSp ? (
+              <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(148px,1fr))",gap:"6px"}}>
+                {ALL_SPECIES.map(sp => {
+                  const count = TRIALS.filter(t => t.species === sp).length;
+                  return (
+                    <button key={sp} onClick={() => setSelSp(sp)}
+                      style={{background:"#1e293b",border:"1px solid #334155",borderRadius:"9px",padding:"11px",textAlign:"left",cursor:"pointer",color:"#e2e8f0",display:"flex",flexDirection:"column",gap:"4px"}}>
+                      <div style={{fontWeight:700,fontSize:"12px"}}>{sp}</div>
+                      <div style={{fontSize:"10px",color:"#475569"}}>{count} trial{count !== 1 ? "s" : ""}</div>
+                      <div style={{display:"flex",gap:"3px",flexWrap:"wrap"}}>
+                        {TRIALS.some(t => t.species === sp && t.lowInput) && <Tag label="Low Input" color="#7c3aed"/>}
+                        {TRIALS.some(t => t.species === sp && t.drought)  && <Tag label="Drought"   color="#dc2626"/>}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div>
+                <button onClick={() => setSelSp(null)} style={{background:"#1e293b",border:"1px solid #334155",color:"#94a3b8",borderRadius:"7px",padding:"6px 10px",cursor:"pointer",fontSize:"12px",marginBottom:"10px"}}>
+                  Back to all species
+                </button>
+                <div style={{fontWeight:700,fontSize:"15px",color:"#fff",marginBottom:"9px"}}>{selSp}</div>
+                {["Standard Trials","Low Input Trials","Drought / Water Use Trials"].map(cat => {
+                  const ts = spTrials.filter(t =>
+                    cat === "Standard Trials" ? !t.lowInput && !t.drought :
+                    cat === "Low Input Trials" ? t.lowInput && !t.drought : t.drought
+                  );
+                  if (!ts.length) return null;
+                  return (
+                    <div key={cat} style={{marginBottom:"12px"}}>
+                      <div style={{fontSize:"10px",fontWeight:700,color:"#475569",textTransform:"uppercase",letterSpacing:".6px",marginBottom:"4px"}}>{cat}</div>
+                      <div style={{display:"flex",flexDirection:"column",gap:"3px"}}>
+                        {ts.map(t => (
+                          <button key={t.id} onClick={() => { setSelId(t.id); doLoad(t.id); setTab("trial"); }}
+                            style={{background:"#1e293b",border:"1px solid #334155",color:"#e2e8f0",borderRadius:"7px",padding:"10px 12px",textAlign:"left",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",gap:"7px",fontSize:"12px"}}>
+                            <span style={{flex:1}}>{t.label}</span>
+                            <div style={{display:"flex",gap:"3px",alignItems:"center"}}>
+                              {cacheHas(t.id) && <Tag label="cached" color="#1e3a5f"/>}
+                              <span style={{fontSize:"11px",color:"#22c55e"}}>Load</span>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+                <div style={{background:"#1e293b",borderRadius:"9px",padding:"11px",marginTop:"5px",fontSize:"11px",color:"#475569",lineHeight:"1.7"}}>
+                  <strong style={{color:"#94a3b8"}}>Cross-trial note:</strong> Rankings reflect only cultivars entered in that specific trial period. Low-input and drought trials use distinct management and should not be compared against standard trials.
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+      </div>{/* end scrollable body */}
+
+      <footer style={{background:"#1e293b",borderTop:"1px solid #334155",padding:"7px 13px",fontSize:"10px",color:"#334155",textAlign:"center",flexShrink:0}}>
+        Data (c) NTEP -- 1-9 scale, 9=ideal -- Not affiliated with NTEP or UMN
+      </footer>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
